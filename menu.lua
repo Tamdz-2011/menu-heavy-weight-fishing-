@@ -1,268 +1,311 @@
 local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
 local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
-local PlayerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
+-- Cấu hình hệ thống key & liên kết
 local SECRET_KEY = "TAMDZ_12H_SECRET_2026"
-local PREMIUM_KEY = "TamdzHub-Key-Premium"
-local GET_KEY_URL = "https://vuotlinkkey.netlify.app"
-local VALID_SECONDS = 12 * 3600
-local MAX_WRONG_TRIES = 3
-local SCRIPT_URL = "https://raw.githubusercontent.com/Tamdz-2011/Heavy-weight-fishing-Upd/refs/heads/main/Heavyweigh%20Fishing.lua"
-local SAVE_FILE = "TamdzHub_HeavyFishing_Key.json"
+local VIP_KEY = "TamdzHub-Key-Premium"
+local PORTAL_URL = "https://paneltamdzhub.netlify.app/"
+local SCRIPT_URL = "https://raw.githubusercontent.com/Tamdz-2011/TamdzHub/main/Heavyweigh%20Fishing.lua"
+local SAVE_FILE = "TamdzHub_KeyCache.txt"
 
-local function signString(str)
-	local h1, h2 = 0x811c9dc5, 0x01000193
-	local combined = str .. "|" .. SECRET_KEY
-	for i = 1, #combined do
-		local c = string.byte(combined, i)
-		h1 = bit32.band(bit32.bxor(h1, c) * 0x01000193, 0xFFFFFFFF)
-		h2 = bit32.band(h2 * 31 + c + (i - 1), 0xFFFFFFFF)
-	end
-	return string.upper(string.format("%08x%08x", h1, h2))
+local MAX_ATTEMPTS = 3
+local attempts = 0
+
+local function getGuiRoot()
+	local ok, root = pcall(function()
+		return CoreGui
+	end)
+	return (ok and root) and root or PlayerGui
 end
 
-local function validateKey(rawInput)
-	local key = type(rawInput) == "string" and string.match(rawInput, "^%s*(.-)%s*$") or ""
-	if key == "" then
-		return false, "Vui lòng nhập Key!"
+local function trimText(str)
+	return (tostring(str or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- Thuật toán ký FNV-1a khớp với phía web
+local function signString(input)
+	local h1 = 0x811c9dc5
+	local h2 = 0x01000193
+	local combined = tostring(input) .. "|" .. SECRET_KEY
+
+	for i = 1, #combined do
+		local byteVal = string.byte(combined, i)
+		h1 = bit32.bxor(h1, byteVal)
+		h1 = bit32.band(h1 * 0x01000193, 0xFFFFFFFF)
+		h2 = bit32.band((h2 * 31) + byteVal + i, 0xFFFFFFFF)
 	end
 
-	if key == PREMIUM_KEY then
+	return string.upper(string.format("%08X%08X", h1, h2))
+end
+
+-- Lưu & đọc key đã xác thực để đồng bộ xuyên suốt phiên và lần vào lại
+local function saveKey(key)
+	local clean = trimText(key)
+	pcall(function()
+		local env = getgenv and getgenv() or _G
+		env.TamdzHubVerifiedKey = clean
+	end)
+	pcall(function()
+		if writefile then
+			writefile(SAVE_FILE, clean)
+		end
+	end)
+end
+
+local function clearSavedKey()
+	pcall(function()
+		local env = getgenv and getgenv() or _G
+		env.TamdzHubVerifiedKey = nil
+	end)
+	pcall(function()
+		if delfile and isfile and isfile(SAVE_FILE) then
+			delfile(SAVE_FILE)
+		elseif writefile then
+			writefile(SAVE_FILE, "")
+		end
+	end)
+end
+
+local function loadSavedKey()
+	local env = getgenv and getgenv() or _G
+	if env and type(env.TamdzHubVerifiedKey) == "string" and trimText(env.TamdzHubVerifiedKey) ~= "" then
+		return trimText(env.TamdzHubVerifiedKey)
+	end
+
+	local ok, data = pcall(function()
+		if isfile and readfile and isfile(SAVE_FILE) then
+			return readfile(SAVE_FILE)
+		end
+		return ""
+	end)
+
+	if ok and type(data) == "string" then
+		return trimText(data)
+	end
+	return ""
+end
+
+-- Kiểm tra tính hợp lệ của key
+local function checkKey(rawKey)
+	local key = trimText(rawKey)
+	if key == "" then
+		return false, "Bạn chưa nhập Key!"
+	end
+
+	if key == VIP_KEY then
 		return true, "Xác thực Key VIP thành công!"
 	end
 
-	local expHex, randPart, sigPart = string.match(key, "^Tamdz%-([0-9A-Fa-f]+)%-([0-9A-Fa-f]+)%-([0-9A-Fa-f]{8})$")
-	if not expHex or not randPart or not sigPart then
-		return false, "Key không hợp lệ!"
+	local expHex, randHex, sigHex = string.match(key, "^Tamdz%-([0-9A-Fa-f]+)%-([0-9A-Fa-f]+)%-([0-9A-Fa-f]+)$")
+	if not expHex or not randHex or not sigHex then
+		return false, "Key sai định dạng TamdzHub!"
 	end
 
-	local expSec = tonumber(expHex, 16)
-	local nowSec = os.time()
-	if not expSec or nowSec >= expSec or (expSec - nowSec) > (VALID_SECONDS + 300) then
-		return false, "Key 12H đã hết hạn hoặc không hợp lệ!"
+	if #sigHex ~= 8 then
+		return false, "Chữ ký Key phải đủ 8 ký tự!"
 	end
 
-	local payload = string.upper(expHex) .. "-" .. string.upper(randPart)
-	if string.upper(sigPart) ~= string.sub(signString(payload), 1, 8) then
-		return false, "Key sai!"
+	local expTimestamp = tonumber(expHex, 16)
+	if not expTimestamp then
+		return false, "Thời hạn Key không hợp lệ!"
 	end
 
-	return true, "Xác thực Key 12H thành công!"
-end
-
-local function canFile()
-	return typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
-end
-
-local function loadKey()
-	if not canFile() then return nil end
-	local ok, exists = pcall(isfile, SAVE_FILE)
-	if not ok or not exists then return nil end
-	local okRead, content = pcall(readfile, SAVE_FILE)
-	if not okRead or type(content) ~= "string" then return nil end
-	return string.match(content, '^%s*"key"%s*:%s*"([^"]+)"') or string.match(content, "^%s*(.-)%s*$")
-end
-
-local function saveKey(keyStr)
-	if not canFile() then return end
-	pcall(writefile, SAVE_FILE, '{"key":"' .. string.gsub(keyStr, '"', '\\"') .. '"}')
-end
-
-local function deleteKey()
-	if canFile() and typeof(delfile) == "function" then
-		local ok, exists = pcall(isfile, SAVE_FILE)
-		if ok and exists then pcall(delfile, SAVE_FILE) end
+	local nowTimestamp = os.time()
+	if nowTimestamp > expTimestamp then
+		return false, "Key đã hết hạn 12H! Hãy lấy Key mới."
 	end
+
+	local payload = string.upper(expHex) .. "-" .. string.upper(randHex)
+	local expectedSig = string.sub(signString(payload), 1, 8)
+	if string.upper(sigHex) ~= expectedSig then
+		return false, "Key không đúng hoặc chữ ký bị sửa!"
+	end
+
+	local remain = expTimestamp - nowTimestamp
+	local hours = math.floor(remain / 3600)
+	local mins = math.floor((remain % 3600) / 60)
+	return true, string.format("Key hợp lệ! Còn %d giờ %d phút.", hours, mins)
 end
 
-local function runMainScript()
-	pcall(function()
+local function launchMainScript()
+	local ok, err = pcall(function()
 		loadstring(game:HttpGet(SCRIPT_URL))()
 	end)
+	if not ok then
+		warn("[TamdzHub] Không tải được script chính: " .. tostring(err))
+	end
 end
 
-local function getGuiParent()
-	local ok, res = pcall(function()
-		return gethui and gethui() or CoreGui
-	end)
-	return (ok and res) or PlayerGui or CoreGui
+-- Nếu đã có key hợp lệ lưu sẵn thì tự mở script chính luôn
+local savedKey = loadSavedKey()
+if savedKey ~= "" then
+	local validSaved = checkKey(savedKey)
+	if validSaved then
+		launchMainScript()
+		return
+	else
+		clearSavedKey()
+		savedKey = ""
+	end
 end
 
-local function buildKeyUi()
-	local parent = getGuiParent()
-	local old = parent:FindFirstChild("TamdzHub_KeySystem_UI")
-	if old then old:Destroy() end
+-- Dọn UI cũ nếu có
+local rootGui = getGuiRoot()
+local existingGui = rootGui:FindFirstChild("TamdzHubKeyUI")
+if existingGui then
+	existingGui:Destroy()
+end
 
-	local wrongCount = 0
+-- Tạo giao diện nhập Key
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "TamdzHubKeyUI"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = rootGui
 
-	local screenGui = Instance.new("ScreenGui")
-	screenGui.Name = "TamdzHub_KeySystem_UI"
-	screenGui.ResetOnSpawn = false
-	screenGui.DisplayOrder = 999999
-	screenGui.IgnoreGuiInset = true
-	screenGui.Parent = parent
+local frame = Instance.new("Frame")
+frame.Size = UDim2.new(0, 340, 0, 232)
+frame.Position = UDim2.new(0.5, -170, 0.5, -116)
+frame.BackgroundColor3 = Color3.fromRGB(15, 15, 22)
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Draggable = true
+frame.Parent = screenGui
 
-	local overlay = Instance.new("Frame")
-	overlay.Size = UDim2.fromScale(1, 1)
-	overlay.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-	overlay.BackgroundTransparency = 0.45
-	overlay.BorderSizePixel = 0
-	overlay.Parent = screenGui
+local frameCorner = Instance.new("UICorner")
+frameCorner.CornerRadius = UDim.new(0, 12)
+frameCorner.Parent = frame
 
-	local card = Instance.new("Frame")
-	card.AnchorPoint = Vector2.new(0.5, 0.5)
-	card.Position = UDim2.fromScale(0.5, 0.5)
-	card.Size = UDim2.new(0, 326, 0, 214)
-	card.BackgroundColor3 = Color3.fromRGB(12, 12, 14)
-	card.BorderSizePixel = 0
-	card.Parent = screenGui
+local frameStroke = Instance.new("UIStroke")
+frameStroke.Color = Color3.fromRGB(168, 85, 247)
+frameStroke.Thickness = 1.5
+frameStroke.Parent = frame
 
-	Instance.new("UICorner", card).CornerRadius = UDim.new(0, 12)
-	local cardStroke = Instance.new("UIStroke", card)
-	cardStroke.Color = Color3.fromRGB(255, 255, 255)
-	cardStroke.Thickness = 1.2
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -24, 0, 30)
+title.Position = UDim2.new(0, 12, 0, 10)
+title.BackgroundTransparency = 1
+title.Text = "TAMDZ HUB • NHẬN & XÁC THỰC KEY"
+title.TextColor3 = Color3.fromRGB(244, 244, 245)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = frame
 
-	local titleLabel = Instance.new("TextLabel")
-	titleLabel.Size = UDim2.new(1, -28, 0, 22)
-	titleLabel.Position = UDim2.new(0, 14, 0, 14)
-	titleLabel.BackgroundTransparency = 1
-	titleLabel.Text = "TAMDZ HUB • KEY SYSTEM"
-	titleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
-	titleLabel.Font = Enum.Font.GothamBold
-	titleLabel.TextSize = 15
-	titleLabel.TextXAlignment = Enum.TextXAlignment.Left
-	titleLabel.Parent = card
+local inputBox = Instance.new("TextBox")
+inputBox.Size = UDim2.new(1, -24, 0, 40)
+inputBox.Position = UDim2.new(0, 12, 0, 48)
+inputBox.BackgroundColor3 = Color3.fromRGB(26, 26, 38)
+inputBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+inputBox.PlaceholderText = "Dán Key Tamdz-... hoặc Key VIP vào đây"
+inputBox.PlaceholderColor3 = Color3.fromRGB(140, 140, 165)
+inputBox.Text = savedKey
+inputBox.ClearTextOnFocus = false
+inputBox.Font = Enum.Font.Code
+inputBox.TextSize = 13
+inputBox.Parent = frame
 
-	local subLabel = Instance.new("TextLabel")
-	subLabel.Size = UDim2.new(1, -28, 0, 16)
-	subLabel.Position = UDim2.new(0, 14, 0, 36)
-	subLabel.BackgroundTransparency = 1
-	subLabel.Text = "Heavyweight Fishing • Key 12H / VIP • Sai 3 lần kick"
-	subLabel.TextColor3 = Color3.fromRGB(165, 165, 175)
-	subLabel.Font = Enum.Font.Gotham
-	subLabel.TextSize = 11
-	subLabel.TextXAlignment = Enum.TextXAlignment.Left
-	subLabel.Parent = card
+local inputCorner = Instance.new("UICorner")
+inputCorner.CornerRadius = UDim.new(0, 8)
+inputCorner.Parent = inputBox
 
-	local inputBox = Instance.new("TextBox")
-	inputBox.Size = UDim2.new(1, -28, 0, 40)
-	inputBox.Position = UDim2.new(0, 14, 0, 62)
-	inputBox.BackgroundColor3 = Color3.fromRGB(22, 22, 26)
-	inputBox.Text = ""
-	inputBox.PlaceholderText = "Nhập Key..."
-	inputBox.PlaceholderColor3 = Color3.fromRGB(120, 120, 130)
-	inputBox.TextColor3 = Color3.fromRGB(255, 255, 255)
-	inputBox.Font = Enum.Font.Code
-	inputBox.TextSize = 13
-	inputBox.ClearTextOnFocus = false
-	inputBox.TextXAlignment = Enum.TextXAlignment.Center
-	inputBox.Parent = card
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -24, 0, 30)
+statusLabel.Position = UDim2.new(0, 12, 0, 96)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "Dán Key rồi bấm XÁC NHẬN, hoặc bấm LẤY KEY để copy link."
+statusLabel.TextColor3 = Color3.fromRGB(161, 161, 170)
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 12
+statusLabel.TextWrapped = true
+statusLabel.Parent = frame
 
-	Instance.new("UICorner", inputBox).CornerRadius = UDim.new(0, 8)
-	local inputStroke = Instance.new("UIStroke", inputBox)
-	inputStroke.Color = Color3.fromRGB(90, 90, 102)
-	inputStroke.Thickness = 1
+local verifyBtn = Instance.new("TextButton")
+verifyBtn.Size = UDim2.new(0.5, -16, 0, 38)
+verifyBtn.Position = UDim2.new(0, 12, 0, 136)
+verifyBtn.BackgroundColor3 = Color3.fromRGB(124, 58, 237)
+verifyBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+verifyBtn.Text = "XÁC NHẬN KEY"
+verifyBtn.Font = Enum.Font.GothamBold
+verifyBtn.TextSize = 13
+verifyBtn.Parent = frame
 
-	local statusLabel = Instance.new("TextLabel")
-	statusLabel.Size = UDim2.new(1, -28, 0, 18)
-	statusLabel.Position = UDim2.new(0, 14, 0, 108)
-	statusLabel.BackgroundTransparency = 1
-	statusLabel.Text = "Sẵn sàng xác thực"
-	statusLabel.TextColor3 = Color3.fromRGB(185, 185, 195)
-	statusLabel.Font = Enum.Font.GothamMedium
-	statusLabel.TextSize = 11
-	statusLabel.TextXAlignment = Enum.TextXAlignment.Center
-	statusLabel.Parent = card
+local verifyCorner = Instance.new("UICorner")
+verifyCorner.CornerRadius = UDim.new(0, 8)
+verifyCorner.Parent = verifyBtn
 
-	local confirmBtn = Instance.new("TextButton")
-	confirmBtn.Size = UDim2.new(0.55, -18, 0, 38)
-	confirmBtn.Position = UDim2.new(0, 14, 0, 136)
-	confirmBtn.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-	confirmBtn.Text = "XÁC NHẬN KEY"
-	confirmBtn.TextColor3 = Color3.fromRGB(10, 10, 12)
-	confirmBtn.Font = Enum.Font.GothamBold
-	confirmBtn.TextSize = 12
-	confirmBtn.AutoButtonColor = false
-	confirmBtn.Parent = card
-	Instance.new("UICorner", confirmBtn).CornerRadius = UDim.new(0, 8)
+local getKeyBtn = Instance.new("TextButton")
+getKeyBtn.Size = UDim2.new(0.5, -16, 0, 38)
+getKeyBtn.Position = UDim2.new(0.5, 4, 0, 136)
+getKeyBtn.BackgroundColor3 = Color3.fromRGB(34, 197, 94)
+getKeyBtn.TextColor3 = Color3.fromRGB(5, 17, 9)
+getKeyBtn.Text = "LẤY KEY"
+getKeyBtn.Font = Enum.Font.GothamBold
+getKeyBtn.TextSize = 13
+getKeyBtn.Parent = frame
 
-	local getKeyBtn = Instance.new("TextButton")
-	getKeyBtn.Size = UDim2.new(0.45, -14, 0, 38)
-	getKeyBtn.Position = UDim2.new(0.55, 4, 0, 136)
-	getKeyBtn.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
-	getKeyBtn.Text = "GET KEY"
-	getKeyBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	getKeyBtn.Font = Enum.Font.GothamBold
-	getKeyBtn.TextSize = 12
-	getKeyBtn.AutoButtonColor = false
-	getKeyBtn.Parent = card
-	Instance.new("UICorner", getKeyBtn).CornerRadius = UDim.new(0, 8)
-	local getKeyStroke = Instance.new("UIStroke", getKeyBtn)
-	getKeyStroke.Color = Color3.fromRGB(255, 255, 255)
-	getKeyStroke.Thickness = 1
+local getKeyCorner = Instance.new("UICorner")
+getKeyCorner.CornerRadius = UDim.new(0, 8)
+getKeyCorner.Parent = getKeyBtn
 
-	local hintLabel = Instance.new("TextLabel")
-	hintLabel.Size = UDim2.new(1, -28, 0, 16)
-	hintLabel.Position = UDim2.new(0, 14, 0, 184)
-	hintLabel.BackgroundTransparency = 1
-	hintLabel.Text = "Key 12H tự hết hạn sau 12h • Key VIP vĩnh viễn"
-	hintLabel.TextColor3 = Color3.fromRGB(125, 125, 136)
-	hintLabel.Font = Enum.Font.Gotham
-	hintLabel.TextSize = 10.5
-	hintLabel.TextXAlignment = Enum.TextXAlignment.Center
-	hintLabel.Parent = card
+local footer = Instance.new("TextLabel")
+footer.Size = UDim2.new(1, -24, 0, 22)
+footer.Position = UDim2.new(0, 12, 0, 188)
+footer.BackgroundTransparency = 1
+footer.Text = "Sai quá 3 lần sẽ tự động ngắt kết nối"
+footer.TextColor3 = Color3.fromRGB(113, 113, 122)
+footer.Font = Enum.Font.Gotham
+footer.TextSize = 11
+footer.Parent = frame
 
-	getKeyBtn.MouseButton1Click:Connect(function()
-		if typeof(setclipboard) == "function" then
-			pcall(setclipboard, GET_KEY_URL)
-			statusLabel.Text = "Đã copy link TamdzHub! Mở trình duyệt lấy Key."
-		else
-			statusLabel.Text = GET_KEY_URL
+getKeyBtn.MouseButton1Click:Connect(function()
+	local copied = false
+	pcall(function()
+		if setclipboard then
+			setclipboard(PORTAL_URL)
+			copied = true
 		end
-		statusLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
 	end)
+	statusLabel.TextColor3 = Color3.fromRGB(74, 222, 128)
+	statusLabel.Text = copied and ("Đã copy link: " .. PORTAL_URL) or ("Link lấy key: " .. PORTAL_URL)
+end)
 
-	confirmBtn.MouseButton1Click:Connect(function()
-		local cleanKey = string.match(inputBox.Text, "^%s*(.-)%s*$") or ""
-		local ok, msg = validateKey(cleanKey)
-		if ok then
-			saveKey(cleanKey)
-			confirmBtn.Active = false
-			getKeyBtn.Active = false
-			statusLabel.Text = msg .. " Đang chạy script..."
-			statusLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
-			task.delay(0.3, function()
-				if screenGui then screenGui:Destroy() end
-				runMainScript()
+verifyBtn.MouseButton1Click:Connect(function()
+	local ok, message = checkKey(inputBox.Text)
+	if ok then
+		saveKey(inputBox.Text)
+		statusLabel.TextColor3 = Color3.fromRGB(74, 222, 128)
+		statusLabel.Text = message .. " Đang mở script..."
+		task.delay(0.35, function()
+			if screenGui and screenGui.Parent then
+				screenGui:Destroy()
+			end
+			launchMainScript()
+		end)
+	else
+		attempts += 1
+		local remainAttempts = MAX_ATTEMPTS - attempts
+		statusLabel.TextColor3 = Color3.fromRGB(248, 113, 113)
+		if remainAttempts > 0 then
+			statusLabel.Text = string.format("%s (Còn %d lần thử)", message, remainAttempts)
+			local shake = TweenService:Create(frame, TweenInfo.new(0.06), {
+				Position = UDim2.new(0.5, -162, 0.5, -116)
+			})
+			shake:Play()
+			shake.Completed:Connect(function()
+				TweenService:Create(frame, TweenInfo.new(0.06), {
+					Position = UDim2.new(0.5, -170, 0.5, -116)
+				}):Play()
 			end)
 		else
-			wrongCount += 1
-			if wrongCount >= MAX_WRONG_TRIES then
-				statusLabel.Text = "Sai key 3 lần! Đang kick..."
-				statusLabel.TextColor3 = Color3.fromRGB(255, 95, 95)
-				task.delay(0.4, function()
-					if LocalPlayer then
-						LocalPlayer:Kick("\n[TAMDZ HUB]\nBạn đã nhập sai Key quá 3 lần.")
-					end
-				end)
-			else
-				statusLabel.Text = msg .. " (Còn " .. tostring(MAX_WRONG_TRIES - wrongCount) .. " lần)"
-				statusLabel.TextColor3 = Color3.fromRGB(255, 120, 120)
-				inputStroke.Color = Color3.fromRGB(255, 110, 110)
-				task.delay(0.7, function()
-					if inputStroke then inputStroke.Color = Color3.fromRGB(90, 90, 102) end
-				end)
-			end
+			statusLabel.Text = "Nhập sai quá 3 lần! Đang ngắt kết nối..."
+			task.delay(0.6, function()
+				LocalPlayer:Kick("[TamdzHub] Bạn đã nhập sai Key quá 3 lần.")
+			end)
 		end
-	end)
-end
-
-local savedKey = loadKey()
-if savedKey and validateKey(savedKey) then
-	runMainScript()
-else
-	deleteKey()
-	buildKeyUi()
-end
+	end
+end)
